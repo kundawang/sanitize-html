@@ -473,6 +473,40 @@ To a link with anchor text:
 <a href="http://somelink.com">Some text</a>
 ```
 
+#### Transactional transform chains for batches
+
+When one set of `transformTags` callbacks is reused across many documents, callbacks that keep their own rules, counters or caches in shared objects can leak one document's rewrites into the next, and a callback that throws can leave partial state behind. `sanitizeHtml.createTransformChain(options, context)` runs each document through the full transform pipeline inside its own transaction.
+
+```js
+const chain = sanitizeHtml.createTransformChain({
+  allowedTags: [ 'p', 'span-x' ],
+  allowedAttributes: { 'span-x': [ 'data-event' ] },
+  transformTags: {
+    span: function (tagName, attribs, tx) {
+      // `tx.config` is this document's isolated copy of the tag-keyed
+      // configuration passed as `context.config`.
+      const rule = tx.config[tagName] || {};
+      tx.counter('spanTransforms'); // transactional counter
+      tx.cacheSet('rule:' + tx.document.event, rule); // staged rule cache
+      attribs['data-event'] = tx.document.event; // temporary attribute
+      if (tx.document.fail) throw new Error('boom');
+      return { tagName: rule.rename || tagName, attribs };
+    }
+  }
+}, {
+  config: { span: { rename: 'span-x' } }
+});
+
+// One document at a time; throws after rollback when a callback fails.
+const html = chain.runDocument({ id: 'd1', event: 'one', html: '<span>hi</span>' });
+
+// Or settle a fixed interleaved batch. Each result is either
+// { status: 'fulfilled', html } or { status: 'rejected', html: null, error }.
+const batch = chain.runBatch([ safeDoc, throwingDoc, recoveredDoc ]);
+```
+
+Every write made through the transaction handle (`tx.counter`, `tx.cacheSet`, `tx.tempSet`, `tx.config`) is staged and is published to the chain only after the whole document is sanitized successfully. If a callback throws, rollback discards the staged counters, rule-cache entries and temporary state before the original error is rethrown; the failed document returns no HTML and the next document starts from the last committed state. The chain's policy cache stores only deep-frozen snapshots of committed policies. Chain instances keep separate stores (`chain.counters`, `chain.ruleCache`, `chain.policyCache`, `chain.clear()`). Ordinary `sanitizeHtml(html, options)` calls and callbacks that declare only `(tagName, attribs)` are unchanged.
+
 ### Filters
 
 You can provide a filter function to remove unwanted tags. Let's suppose we need to remove empty `a` tags like:

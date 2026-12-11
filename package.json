@@ -5,10 +5,11 @@
   "sideEffects": false,
   "main": "index.js",
   "files": [
-    "index.js"
+    "index.js",
+    "transform-chain.js"
   ],
   "scripts": {
-    "test": "npx eslint . && mocha test/test.js"
+    "test": "eslint . && mocha test/test.js test/transform-chain.js"
   },
   "repository": {
     "type": "git",

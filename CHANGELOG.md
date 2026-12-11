@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `sanitizeHtml.createTransformChain(options, context)` and `sanitizeHtml.transformBatch(documents, options)` for batch cleaning with shared transform callbacks. Each document runs through the full transform chain in a transaction with staged counters, rule cache and temporary state; a callback failure rolls back all staged writes before the error is rethrown, no partial HTML is published for the failed document, and the policy cache retains only committed snapshots. Per-call options are now deep-cloned so nested rule collections never share references with the defaults or the caller's configuration. Existing `sanitizeHtml(html, options)` behavior and callbacks using the historical `(tagName, attribs)` signature are unchanged.
+
 ## 2.17.0 (2025-05-14)
 
 - Add `preserveEscapedAttributes`, allowing attributes on escaped disallowed tags to be retained. Thanks to [Ben Elliot](https://github.com/benelliott) for this new option.

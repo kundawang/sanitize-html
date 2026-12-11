@@ -4,6 +4,11 @@ const { isPlainObject } = require('is-plain-object');
 const deepmerge = require('deepmerge');
 const parseSrcset = require('parse-srcset');
 const { parse: postcssParse } = require('postcss');
+const {
+  mergeOptions,
+  createTransformChain,
+  TransformChain
+} = require('./transform-chain');
 // Tags that can conceivably represent stand-alone media.
 const mediaTags = [
   'img', 'audio', 'video', 'picture', 'svg',
@@ -79,7 +84,12 @@ const VALID_HTML_ATTRIBUTE_NAME = /^[^\0\t\n\f\r /<=>]+$/;
 // invocation as a guard against this exploit:
 // https://github.com/fb55/htmlparser2/issues/105
 
-function sanitizeHtml(html, options, _recursing) {
+// `transformTransaction` is the optional per-document transaction handle
+// created by transform-chain.js. It is passed as the third argument to
+// transform callbacks so batch jobs can stage counters, rule-cache entries
+// and temporary state with commit/rollback semantics. Direct callers leave
+// it undefined and retain the historical two-argument callback contract.
+function sanitizeHtml(html, options, _recursing, transformTransaction) {
   if (html == null) {
     return '';
   }
@@ -115,8 +125,15 @@ function sanitizeHtml(html, options, _recursing) {
     };
   }
 
-  options = Object.assign({}, sanitizeHtml.defaults, options);
-  options.parser = Object.assign({}, htmlParserDefaults, options.parser);
+  // Build this call's own working copy of the configuration. Override
+  // semantics match Object.assign (a key present on the caller's options,
+  // including false/null/empty-array, replaces the defaults' key wholesale),
+  // but every nested plain object and array is cloned, so the call shares no
+  // mutable rule collection with sanitizeHtml.defaults, the caller's options
+  // object or a cached policy snapshot. Functions and RegExps (transform
+  // callbacks, class matchers) stay shared by reference.
+  options = mergeOptions(sanitizeHtml.defaults, options);
+  options.parser = mergeOptions(htmlParserDefaults, options.parser);
 
   const tagAllowed = function (name) {
     return options.allowedTags === false || (options.allowedTags || []).indexOf(name) > -1;
@@ -241,7 +258,7 @@ function sanitizeHtml(html, options, _recursing) {
       const hasText = !!frame.text;
       let transformedTag;
       if (has(transformTagsMap, name)) {
-        transformedTag = transformTagsMap[name](name, attribs);
+        transformedTag = transformTagsMap[name](name, attribs, transformTransaction);
 
         frame.attribs = attribs = transformedTag.attribs;
 
@@ -255,7 +272,7 @@ function sanitizeHtml(html, options, _recursing) {
         }
       }
       if (transformTagsAll) {
-        transformedTag = transformTagsAll(name, attribs);
+        transformedTag = transformTagsAll(name, attribs, transformTransaction);
 
         frame.attribs = attribs = transformedTag.attribs;
         if (name !== transformedTag.tagName) {
@@ -953,4 +970,34 @@ sanitizeHtml.simpleTransform = function(newTagName, newAttribs, merge) {
       attribs: attribs
     };
   };
+};
+
+// ---------------------------------------------------------------------------
+// Per-document transactional transformation chain
+// ---------------------------------------------------------------------------
+
+// Create a chain that executes a batch of documents through the shared
+// transform callbacks one document at a time, each inside a transaction.
+// `options` is the same configuration accepted by sanitizeHtml; `context.config`
+// is the optional tag-name-keyed rule map exposed to callbacks as
+// `tx.config`. The returned chain has runDocument(htmlOrDescriptor) and
+// runBatch(documents) methods plus committed stores (policyCache, ruleCache,
+// counters). See transform-chain.js and test/transform-chain.js.
+sanitizeHtml.createTransformChain = function(options, context) {
+  context = context || {};
+  return createTransformChain(options, Object.assign({
+    sanitizeHtml: sanitizeHtml
+  }, context));
+};
+
+// The chain class and its transaction are also available for advanced use
+// (custom stores, standalone transactions).
+sanitizeHtml.TransformChain = TransformChain;
+
+// Convenience one-shot batch entry point:
+// sanitizeHtml.transformBatch([htmlA, descriptorB, ...], options)
+// returns { results, fulfilled, rejected }; a failing document appears as a
+// rejected result with the original error and no HTML, never as a half output.
+sanitizeHtml.transformBatch = function(documents, options, context) {
+  return sanitizeHtml.createTransformChain(options, context).runBatch(documents);
 };
