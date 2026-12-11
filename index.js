@@ -12,6 +12,225 @@ const mediaTags = [
 // Tags that are inherently vulnerable to being used in XSS attacks.
 const vulnerableTags = [ 'script', 'style' ];
 
+// ---------------------------------------------------------------------------
+// Cross-content-model tag identity (HTML / SVG / MathML)
+//
+// A sanitized document is ordinary HTML, but its fragments may carry inline
+// SVG and MathML. In those foreign content models a tag is a local name inside
+// a namespace: the same local name (`title`, `style`, `a`, `script`) means a
+// different element in HTML, SVG and MathML, and XML-style prefixes
+// (`svg:script`), letter case (`<SCRIPT>`) and self-closing spelling
+// (`<circle/>`) must not make the policy rules recognize a different tag.
+// The helpers below resolve the content model and canonical identity of each
+// parsed tag. They only inform policy and safety decisions; the name written
+// to the output is always the name the parser supplied, so callers that opt
+// into case-preserving parsing keep their original spelling.
+// ---------------------------------------------------------------------------
+const XMLNS_HTML = 'http://www.w3.org/1999/xhtml';
+const XMLNS_SVG = 'http://www.w3.org/2000/svg';
+const XMLNS_MATHML = 'http://www.w3.org/1998/Math/MathML';
+const XMLNS_XLINK = 'http://www.w3.org/1999/xlink';
+
+const MODEL_HTML = 'html';
+const MODEL_SVG = 'svg';
+const MODEL_MATHML = 'mathml';
+const MODEL_UNKNOWN = 'unknown';
+
+// In text/html the tag name itself bootstraps the foreign namespace even
+// when no xmlns attribute is present.
+const foreignModelByLocalName = {
+  svg: MODEL_SVG,
+  math: MODEL_MATHML
+};
+
+// Conventional prefixes used by serialized SVG/MathML fragments even when a
+// prefix binding is not repeated on every tag.
+const conventionalModelPrefixes = {
+  svg: MODEL_SVG,
+  math: MODEL_MATHML,
+  html: MODEL_HTML,
+  xhtml: MODEL_HTML
+};
+
+const knownNamespaceUris = new Set([
+  XMLNS_HTML,
+  XMLNS_SVG,
+  XMLNS_MATHML,
+  XMLNS_XLINK
+]);
+
+function attributeValueIgnoreCase(attribs, wantedName) {
+  if (!attribs) {
+    return null;
+  }
+  const wanted = wantedName.toLowerCase();
+  const keys = Object.keys(attribs);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === wanted) {
+      return attribs[keys[i]];
+    }
+  }
+  return null;
+}
+
+// HTML integration points inside foreign content expose an HTML parsing
+// boundary to their children (HTML spec). `annotation-xml` only does so for
+// the HTML encodings.
+function isHtmlIntegrationPoint(localLower, attribs) {
+  if (localLower === 'foreignobject') {
+    return true;
+  }
+  if (localLower === 'annotation-xml') {
+    const encoding = attributeValueIgnoreCase(attribs, 'encoding');
+    return encoding === 'text/html' || encoding === 'application/xhtml+xml';
+  }
+  return false;
+}
+
+// Lowercased, trimmed, non-empty colon-separated name parts. A browser may
+// resolve any part of a prefixed or multiply-colon name as the local name,
+// so policy and safety matching consults every part.
+function namePartsLower(name) {
+  return String(name == null ? '' : name)
+    .toLowerCase()
+    .split(':')
+    .map(function(part) {
+      return part.trim();
+    })
+    .filter(Boolean);
+}
+
+function namespaceUriForModel(model) {
+  if (model === MODEL_SVG) {
+    return XMLNS_SVG;
+  }
+  if (model === MODEL_MATHML) {
+    return XMLNS_MATHML;
+  }
+  return XMLNS_HTML;
+}
+
+// Resolve the content model / namespace identity of one opening tag.
+// `parentFrame` is the sanitizer frame of the enclosing element, if any.
+// This is a pure function of the tag, its attributes and the inherited
+// namespace scope; it never mutates its inputs or any shared state.
+function resolveTagIdentity(name, attribs, parentFrame) {
+  const rawName = String(name == null ? '' : name);
+  const partsLower = namePartsLower(rawName);
+  const colonAt = rawName.indexOf(':');
+  const prefixLower = colonAt === -1 ? null : rawName.slice(0, colonAt).toLowerCase();
+  const localLower = colonAt === -1
+    ? rawName.toLowerCase()
+    : rawName.slice(colonAt + 1).toLowerCase();
+
+  // Inherit the ancestor xmlns scope, then apply declarations on this tag
+  // (a declaration on the tag itself shadows the inherited binding).
+  const nsMap = Object.assign({}, parentFrame && parentFrame.nsMap);
+  let defaultUri = nsMap[''] || null;
+  if (attribs) {
+    Object.keys(attribs).forEach(function(attrName) {
+      const lowerAttrName = attrName.toLowerCase();
+      const value = attribs[attrName] == null ? '' : String(attribs[attrName]);
+      if (lowerAttrName === 'xmlns') {
+        nsMap[''] = value;
+        defaultUri = value;
+      } else if (lowerAttrName.indexOf('xmlns:') === 0) {
+        nsMap[lowerAttrName.slice(6)] = value;
+      }
+    });
+  }
+
+  let model;
+  let uri = null;
+  let unknownNamespace = false;
+
+  if (prefixLower !== null) {
+    if (Object.prototype.hasOwnProperty.call(nsMap, prefixLower)) {
+      uri = nsMap[prefixLower];
+    } else if (conventionalModelPrefixes[prefixLower]) {
+      // Undeclared but conventionally namespaced spelling, e.g. <svg:script>
+      // in an SVG fragment.
+      model = conventionalModelPrefixes[prefixLower];
+      uri = namespaceUriForModel(model);
+    } else if (parentFrame && parentFrame.model !== MODEL_UNKNOWN) {
+      // A prefix introduced inside a known foreign model without a binding
+      // is treated as part of that surrounding model for tag classification.
+      model = parentFrame.contentModel || parentFrame.model;
+      uri = parentFrame.contentUri || parentFrame.uri;
+    } else {
+      model = MODEL_UNKNOWN;
+      unknownNamespace = true;
+    }
+
+    if (model === undefined) {
+      if (uri === XMLNS_SVG) {
+        model = MODEL_SVG;
+      } else if (uri === XMLNS_MATHML) {
+        model = MODEL_MATHML;
+      } else if (uri === XMLNS_HTML) {
+        model = MODEL_HTML;
+      } else if (uri === XMLNS_XLINK) {
+        // XLink is an attribute namespace, not a content model; an
+        // element carrying it stays in its surrounding model.
+        model = parentFrame ? (parentFrame.contentModel || parentFrame.model) : MODEL_UNKNOWN;
+        if (!parentFrame) {
+          unknownNamespace = true;
+        }
+      } else {
+        model = MODEL_UNKNOWN;
+        unknownNamespace = true;
+      }
+    }
+  } else if (foreignModelByLocalName[localLower]) {
+    model = foreignModelByLocalName[localLower];
+    uri = model === MODEL_SVG ? XMLNS_SVG : XMLNS_MATHML;
+  } else if (defaultUri === XMLNS_SVG) {
+    model = MODEL_SVG;
+    uri = XMLNS_SVG;
+  } else if (defaultUri === XMLNS_MATHML) {
+    model = MODEL_MATHML;
+    uri = XMLNS_MATHML;
+  } else if (defaultUri === XMLNS_HTML) {
+    model = MODEL_HTML;
+    uri = XMLNS_HTML;
+  } else if (defaultUri && !knownNamespaceUris.has(defaultUri)) {
+    model = MODEL_UNKNOWN;
+    uri = defaultUri;
+    unknownNamespace = true;
+  } else if (parentFrame) {
+    model = parentFrame.contentModel || parentFrame.model;
+    uri = parentFrame.contentUri || parentFrame.uri;
+    unknownNamespace = !!parentFrame.unknownNamespace && model === MODEL_UNKNOWN;
+  } else {
+    model = MODEL_HTML;
+    uri = XMLNS_HTML;
+  }
+
+  // Children inherit the model exposed by this element. At an HTML
+  // integration point inside foreign content the boundary switches back to
+  // the HTML namespace for the element's descendants.
+  let contentModel = model;
+  let contentUri = uri;
+  if ((model === MODEL_SVG || model === MODEL_MATHML) &&
+    isHtmlIntegrationPoint(localLower, attribs)) {
+    contentModel = MODEL_HTML;
+    contentUri = XMLNS_HTML;
+  }
+
+  return {
+    rawName: rawName,
+    partsLower: partsLower,
+    prefixLower: prefixLower,
+    localLower: localLower,
+    model: model,
+    uri: uri,
+    unknownNamespace: unknownNamespace,
+    nsMap: nsMap,
+    contentModel: contentModel,
+    contentUri: contentUri
+  };
+}
+
 function each(obj, cb) {
   if (obj) {
     Object.keys(obj).forEach(function (key) {
@@ -121,6 +340,124 @@ function sanitizeHtml(html, options, _recursing) {
   const tagAllowed = function (name) {
     return options.allowedTags === false || (options.allowedTags || []).indexOf(name) > -1;
   };
+
+  // Namespace-aware allow decision. A finite allowlist matches an explicit
+  // qualified spelling in every namespace; canonical local-name rules apply
+  // to tags inside a known content model (HTML/SVG/MathML). A tag in an
+  // unknown namespace may only enter through an explicit qualified key, so
+  // `foo:bar` cannot ride on a policy entry for the HTML/SVG name `bar` and
+  // same-named tags from different content models are never merged.
+  function tagIsAllowedByPolicy(name, frame) {
+    if (options.allowedTags === false) {
+      return true;
+    }
+    const allowed = options.allowedTags || [];
+    const lowerName = String(name == null ? '' : name).toLowerCase();
+    if (allowed.indexOf(name) > -1 || allowed.indexOf(lowerName) > -1) {
+      return true;
+    }
+    const id = frame && frame.identity;
+    if (id && name === frame.tag && !id.unknownNamespace) {
+      // The canonical local name (the part after the first colon) is the
+      // policy key for flat tables; the model-qualified key distinguishes
+      // same-named elements across HTML/SVG/MathML. Namespace *prefixes* are
+      // not local names and are never matched as allowlist entries here.
+      if (allowed.indexOf(id.localLower) > -1) {
+        return true;
+      }
+      if ((id.model === MODEL_SVG || id.model === MODEL_MATHML) &&
+        allowed.indexOf(id.model + ':' + id.localLower) > -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Resolve the key used to look up tag-scoped attribute/class/style maps.
+  // Exact keys retain today's behavior; otherwise fall back to the canonical
+  // local name so a flat SVG/MathML table governs prefixed/cased spellings.
+  function policyTagKey(name, frame, map) {
+    if (!map) {
+      return name;
+    }
+    if (has(map, name)) {
+      return name;
+    }
+    const lowerName = String(name == null ? '' : name).toLowerCase();
+    if (has(map, lowerName)) {
+      return lowerName;
+    }
+    const id = frame && frame.identity;
+    if (id && name === frame.tag) {
+      if (id.localLower && has(map, id.localLower)) {
+        return id.localLower;
+      }
+      if ((id.model === MODEL_SVG || id.model === MODEL_MATHML) &&
+        has(map, id.model + ':' + id.localLower)) {
+        return id.model + ':' + id.localLower;
+      }
+    }
+    return name;
+  }
+
+  // Case-insensitive membership for attribute lists whose canonical spelling
+  // is lowercase (the documented policy form).
+  function attributeNameListed(list, attrName) {
+    if (!Array.isArray(list)) {
+      return false;
+    }
+    if (list.indexOf(attrName) !== -1) {
+      return true;
+    }
+    const lowerAttrName = String(attrName).toLowerCase();
+    return list.some(function(entry) {
+      return typeof entry === 'string' && entry.toLowerCase() === lowerAttrName;
+    });
+  }
+
+  // Whether an attribute is a URL sink that must pass the scheme policy.
+  // Colon-separated parts are checked so `xlink:href`, `XLINK:HREF` and
+  // other prefixed spellings of href/src/cite cannot bypass scheme checks.
+  function isSchemeCheckedAttribute(attrName) {
+    const configured = (options.allowedSchemesAppliedToAttributes || [])
+      .map(function(attr) {
+        return String(attr).toLowerCase();
+      });
+    const lowerAttrName = String(attrName == null ? '' : attrName).toLowerCase();
+    if (configured.indexOf(lowerAttrName) !== -1) {
+      return true;
+    }
+    return namePartsLower(attrName).some(function(part) {
+      return configured.indexOf(part) !== -1 || part === 'href';
+    });
+  }
+
+  // True when the tag's canonical identity includes `local` (any colon
+  // part, case-folded), e.g. `svg:script` / `SCRIPT` is a script tag.
+  function canonicalTagIs(name, frame, local) {
+    const wanted = String(local).toLowerCase();
+    if (String(name == null ? '' : name).toLowerCase() === wanted) {
+      return true;
+    }
+    if (frame && frame.identity && name === frame.tag) {
+      return frame.identity.partsLower.indexOf(wanted) !== -1;
+    }
+    return namePartsLower(name).indexOf(wanted) !== -1;
+  }
+
+  function insideForeignContentModel(stackFrames) {
+    return stackFrames.some(function(frame) {
+      if (!frame) {
+        return false;
+      }
+      if (frame.model === MODEL_SVG || frame.model === MODEL_MATHML) {
+        return true;
+      }
+      return namePartsLower(frame.tag).some(function(part) {
+        return part === 'svg' || part === 'math';
+      });
+    });
+  }
 
   // vulnerableTags
   vulnerableTags.forEach(function (tag) {
@@ -234,7 +571,16 @@ function sanitizeHtml(html, options, _recursing) {
         skipTextDepth++;
         return;
       }
+      const parentFrame = stack[stack.length - 1];
       const frame = new Frame(name, attribs);
+      // Resolve the cross-content-model identity of the parsed tag before
+      // any transform renames it. The identity drives namespace-aware policy
+      // and safety decisions while the original `name` stays the serialized
+      // spelling.
+      frame.identity = resolveTagIdentity(name, attribs, parentFrame);
+      frame.nsMap = frame.identity.nsMap;
+      frame.model = frame.identity.model;
+      frame.contentModel = frame.identity.contentModel;
       stack.push(frame);
 
       let skip = false;
@@ -264,11 +610,20 @@ function sanitizeHtml(html, options, _recursing) {
         }
       }
 
-      if (!tagAllowed(name) || (options.disallowedTagsMode === 'recursiveEscape' && !isEmptyObject(skipMap)) || (options.nestingLimit != null && depth >= options.nestingLimit)) {
+      // Key into the tag-scoped attribute/class maps. When a transform has
+      // renamed the tag, the new name is the policy key exactly as before.
+      const policyTagName = policyTagKey(name, frame, allowedAttributesMap);
+      const canonicalScript = canonicalTagIs(name, frame, 'script');
+      const canonicalIframe = canonicalTagIs(name, frame, 'iframe');
+      const tagIsNonText = nonTextTagsArray.some(function(nonTextTag) {
+        return canonicalTagIs(name, frame, nonTextTag);
+      });
+
+      if (!tagIsAllowedByPolicy(name, frame) || (options.disallowedTagsMode === 'recursiveEscape' && !isEmptyObject(skipMap)) || (options.nestingLimit != null && depth >= options.nestingLimit)) {
         skip = true;
         skipMap[depth] = true;
         if (options.disallowedTagsMode === 'discard' || options.disallowedTagsMode === 'completelyDiscard') {
-          if (nonTextTagsArray.indexOf(name) !== -1) {
+          if (tagIsNonText) {
             skipText = true;
             skipTextDepth = 1;
           }
@@ -294,7 +649,7 @@ function sanitizeHtml(html, options, _recursing) {
       }
       result += '<' + name;
 
-      if (name === 'script') {
+      if (canonicalScript) {
         if (options.allowedScriptHostnames || options.allowedScriptDomains) {
           frame.innerText = '';
         }
@@ -307,7 +662,7 @@ function sanitizeHtml(html, options, _recursing) {
         each(attribs, function(value, a) {
           result += ' ' + a + '="' + escapeHtml((value || ''), true) + '"';
         });
-      } else if (!allowedAttributesMap || has(allowedAttributesMap, name) || allowedAttributesMap['*']) {
+      } else if (!allowedAttributesMap || has(allowedAttributesMap, policyTagName) || allowedAttributesMap['*']) {
         each(attribs, function(value, a) {
           if (!VALID_HTML_ATTRIBUTE_NAME.test(a)) {
             // This prevents part of an attribute name in the output from being
@@ -315,11 +670,12 @@ function sanitizeHtml(html, options, _recursing) {
             delete frame.attribs[a];
             return;
           }
+          const attrLower = a.toLowerCase();
           // If the value is empty, check if the attribute is in the allowedEmptyAttributes array.
           // If it is not in the allowedEmptyAttributes array, and it is a known non-boolean attribute, delete it
           // List taken from https://html.spec.whatwg.org/multipage/indices.html#attributes-3
-          if (value === '' && (!options.allowedEmptyAttributes.includes(a)) &&
-            (options.nonBooleanAttributes.includes(a) || options.nonBooleanAttributes.includes('*'))) {
+          if (value === '' && !attributeNameListed(options.allowedEmptyAttributes, a) &&
+            (attributeNameListed(options.nonBooleanAttributes, a) || options.nonBooleanAttributes.includes('*'))) {
             delete frame.attribs[a];
             return;
           }
@@ -327,14 +683,14 @@ function sanitizeHtml(html, options, _recursing) {
           // as necessary if there are specific values defined.
           let passedAllowedAttributesMapCheck = false;
           if (!allowedAttributesMap ||
-            (has(allowedAttributesMap, name) && allowedAttributesMap[name].indexOf(a) !== -1) ||
-            (allowedAttributesMap['*'] && allowedAttributesMap['*'].indexOf(a) !== -1) ||
-            (has(allowedAttributesGlobMap, name) && allowedAttributesGlobMap[name].test(a)) ||
-            (allowedAttributesGlobMap['*'] && allowedAttributesGlobMap['*'].test(a))) {
+            (has(allowedAttributesMap, policyTagName) && attributeNameListed(allowedAttributesMap[policyTagName], a)) ||
+            (allowedAttributesMap['*'] && attributeNameListed(allowedAttributesMap['*'], a)) ||
+            (has(allowedAttributesGlobMap, policyTagName) && (allowedAttributesGlobMap[policyTagName].test(a) || allowedAttributesGlobMap[policyTagName].test(attrLower))) ||
+            (allowedAttributesGlobMap['*'] && (allowedAttributesGlobMap['*'].test(a) || allowedAttributesGlobMap['*'].test(attrLower)))) {
             passedAllowedAttributesMapCheck = true;
-          } else if (allowedAttributesMap && allowedAttributesMap[name]) {
-            for (const o of allowedAttributesMap[name]) {
-              if (isPlainObject(o) && o.name && (o.name === a)) {
+          } else if (allowedAttributesMap && allowedAttributesMap[policyTagName]) {
+            for (const o of allowedAttributesMap[policyTagName]) {
+              if (isPlainObject(o) && o.name && (o.name.toLowerCase() === attrLower)) {
                 passedAllowedAttributesMapCheck = true;
                 let newValue = '';
                 if (o.multiple === true) {
@@ -358,14 +714,14 @@ function sanitizeHtml(html, options, _recursing) {
             }
           }
           if (passedAllowedAttributesMapCheck) {
-            if (options.allowedSchemesAppliedToAttributes.indexOf(a) !== -1) {
-              if (naughtyHref(name, value)) {
+            if (isSchemeCheckedAttribute(a)) {
+              if (naughtyHref(policyTagName, value)) {
                 delete frame.attribs[a];
                 return;
               }
             }
 
-            if (name === 'script' && a === 'src') {
+            if (canonicalScript && attrLower === 'src') {
 
               let allowed = true;
 
@@ -391,7 +747,7 @@ function sanitizeHtml(html, options, _recursing) {
               }
             }
 
-            if (name === 'iframe' && a === 'src') {
+            if (canonicalIframe && attrLower === 'src') {
               let allowed = true;
               try {
                 const parsed = parseUrl(value);
@@ -420,11 +776,11 @@ function sanitizeHtml(html, options, _recursing) {
                 return;
               }
             }
-            if (a === 'srcset') {
+            if (attrLower === 'srcset' || attrLower === 'imagesrcset') {
               try {
                 let parsed = parseSrcset(value);
                 parsed.forEach(function(value) {
-                  if (naughtyHref('srcset', value.url)) {
+                  if (naughtyHref(policyTagName, value.url)) {
                     value.evil = true;
                   }
                 });
@@ -446,11 +802,11 @@ function sanitizeHtml(html, options, _recursing) {
                 return;
               }
             }
-            if (a === 'class') {
-              const allowedSpecificClasses = allowedClassesMap[name];
+            if (attrLower === 'class') {
+              const allowedSpecificClasses = allowedClassesMap[policyTagName];
               const allowedWildcardClasses = allowedClassesMap['*'];
-              const allowedSpecificClassesGlob = allowedClassesGlobMap[name];
-              const allowedSpecificClassesRegex = allowedClassesRegexMap[name];
+              const allowedSpecificClassesGlob = allowedClassesGlobMap[policyTagName];
+              const allowedSpecificClassesRegex = allowedClassesRegexMap[policyTagName];
               const allowedWildcardClassesRegex = allowedClassesRegexMap['*'];
               const allowedWildcardClassesGlob = allowedClassesGlobMap['*'];
               const allowedClassesGlobs = [
@@ -471,7 +827,7 @@ function sanitizeHtml(html, options, _recursing) {
                 return;
               }
             }
-            if (a === 'style') {
+            if (attrLower === 'style') {
               if (options.parseStyleAttributes) {
                 try {
                   const abstractSyntaxTree = postcssParse(name + ' {' + value + '}', { map: false });
@@ -497,7 +853,7 @@ function sanitizeHtml(html, options, _recursing) {
             result += ' ' + a;
             if (value && value.length) {
               result += '="' + escapeHtml(value, true) + '"';
-            } else if (options.allowedEmptyAttributes.includes(a)) {
+            } else if (attributeNameListed(options.allowedEmptyAttributes, a)) {
               result += '=""';
             }
           } else {
@@ -533,14 +889,28 @@ function sanitizeHtml(html, options, _recursing) {
         text = lastFrame.innerText !== undefined ? lastFrame.innerText : text;
       }
 
-      if (options.disallowedTagsMode === 'completelyDiscard' && !tagAllowed(tag)) {
+      const tagAllowedForFrame = lastFrame
+        ? tagIsAllowedByPolicy(tag, lastFrame)
+        : tagAllowed(tag);
+      const isScriptText = canonicalTagIs(tag, lastFrame, 'script');
+      const isStyleText = canonicalTagIs(tag, lastFrame, 'style');
+
+      if (options.disallowedTagsMode === 'completelyDiscard' && !tagAllowedForFrame) {
         text = '';
-      } else if ((options.disallowedTagsMode === 'discard' || options.disallowedTagsMode === 'completelyDiscard') && ((tag === 'script') || (tag === 'style'))) {
+      } else if ((options.disallowedTagsMode === 'discard' || options.disallowedTagsMode === 'completelyDiscard') && isScriptText) {
         // htmlparser2 gives us these as-is. Escaping them ruins the content. Allowing
         // script tags is, by definition, game over for XSS protection, so if that's
-        // your concern, don't allow them. The same is essentially true for style tags
-        // which have their own collection of XSS vectors.
+        // your concern, don't allow them. Namespace prefixes and letter case do not
+        // change the element's identity.
         result += text;
+      } else if ((options.disallowedTagsMode === 'discard' || options.disallowedTagsMode === 'completelyDiscard') && isStyleText) {
+        // A <style> inside SVG or MathML is a foreign-content element to a
+        // browser in some parses and its content may be read as markup (e.g.
+        // inside MathML annotation-xml); a literal '<' could reopen a tag.
+        // Write it as a CSS escape that means the same in a stylesheet and is
+        // plain text in markup. Top-level HTML stylesheets keep their content.
+        const inForeignModel = insideForeignContentModel(stack);
+        result += inForeignModel ? text.replace(/</g, '\\3c ') : text;
       } else if (!addedText) {
         const escaped = escapeHtml(text, false);
         if (options.textFilter) {
@@ -623,7 +993,7 @@ function sanitizeHtml(html, options, _recursing) {
         // Already output />
         options.selfClosing.indexOf(name) !== -1 ||
         // Escaped tag, closing tag is implied
-        (isImplied && !tagAllowed(name) && [ 'escape', 'recursiveEscape' ].indexOf(options.disallowedTagsMode) >= 0)
+        (isImplied && !tagIsAllowedByPolicy(name, frame) && [ 'escape', 'recursiveEscape' ].indexOf(options.disallowedTagsMode) >= 0)
       ) {
         if (skip) {
           result = tempResult;
