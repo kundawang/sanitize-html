@@ -2,6 +2,8 @@
 
 ## UNRELEASED
 
+- Add `sanitizeHtml.policy`, a per-request policy snapshot API. Initial configurations are cached once as deep-frozen originals and every request receives an isolated frozen snapshot, so per-request tag/attribute changes and failed calls cannot leak into the cache or other requests. Includes `register`, `release`, `retry`, `allowTags`, `disallowTags` and `allowAttributes`.
+- Build each sanitize call's options from deep-cloned defaults and input, so a call can no longer mutate nested arrays or objects shared with `sanitizeHtml.defaults`.
 - Fix unclosed tags (e.g., `<hello`) returning empty string in `escape` and `recursiveEscape` modes. Fixes [#706](https://github.com/apostrophecms/sanitize-html/issues/706).
 
 ## 2.17.0 (2025-05-14)

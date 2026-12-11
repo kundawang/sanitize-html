@@ -4,6 +4,7 @@ const { isPlainObject } = require('is-plain-object');
 const deepmerge = require('deepmerge');
 const parseSrcset = require('parse-srcset');
 const { parse: postcssParse } = require('postcss');
+const policy = require('./policy');
 // Tags that can conceivably represent stand-alone media.
 const mediaTags = [
   'img', 'audio', 'video', 'picture', 'svg',
@@ -43,6 +44,46 @@ function isEmptyObject(obj) {
     }
   }
   return true;
+}
+
+// Build a per-call options object with `Object.assign`-compatible override
+// semantics: any key present on `override` (including `false`, `null` and
+// empty arrays) replaces the matching key in `base` wholesale — nested
+// option objects such as `allowedAttributes` are never recursively merged
+// with the defaults, matching the library's historical public behavior.
+//
+// Both sides are deep-cloned first, however, so the returned object shares
+// no array or plain-object reference with either argument. That isolation is
+// what keeps a request's configuration changes (or a cached policy snapshot)
+// from leaking back into the shared defaults or into another request.
+function mergeOptions(base, override) {
+  const result = {};
+  const source = isPlainObject(base) ? base : {};
+  Object.keys(source).forEach(function(key) {
+    result[key] = cloneConfigValue(source[key]);
+  });
+  if (isPlainObject(override)) {
+    Object.keys(override).forEach(function(key) {
+      result[key] = cloneConfigValue(override[key]);
+    });
+  }
+  return result;
+}
+
+// Clone the mergeable parts of a configuration value; non-plain values
+// (functions, RegExps, primitives) are returned as-is.
+function cloneConfigValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(cloneConfigValue);
+  }
+  if (isPlainObject(value)) {
+    const copy = {};
+    Object.keys(value).forEach(function(key) {
+      copy[key] = cloneConfigValue(value[key]);
+    });
+    return copy;
+  }
+  return value;
 }
 
 function stringifySrcset(parsedSrcset) {
@@ -115,8 +156,14 @@ function sanitizeHtml(html, options, _recursing) {
     };
   }
 
-  options = Object.assign({}, sanitizeHtml.defaults, options);
-  options.parser = Object.assign({}, htmlParserDefaults, options.parser);
+  // Build this call's own working copy of the configuration. Override
+  // semantics match `Object.assign`, but every nested array and object is
+  // cloned, so the call never shares a reference with
+  // `sanitizeHtml.defaults` or with the options object passed by the
+  // caller: per-request changes cannot leak into the shared defaults, a
+  // cached policy snapshot, or another request.
+  options = mergeOptions(sanitizeHtml.defaults, options);
+  options.parser = mergeOptions(htmlParserDefaults, options.parser);
 
   const tagAllowed = function (name) {
     return options.allowedTags === false || (options.allowedTags || []).indexOf(name) > -1;
@@ -964,3 +1011,74 @@ sanitizeHtml.simpleTransform = function(newTagName, newAttribs, merge) {
     };
   };
 };
+
+// Per-request policy snapshots.
+//
+// Multi-tenant applications reuse the same initial sanitize-html
+// configuration across requests while occasionally extending it for a single
+// request (e.g. allowing an extra tag). Sharing one mutable configuration
+// object leaks those per-request changes into every later request built from
+// the same configuration. This API keeps a frozen, cached copy of each
+// initial configuration and hands out isolated, frozen snapshots.
+sanitizeHtml.policy = {
+  // Expose the lower-level cache primitives.
+  register: policy.register,
+  release: policy.release,
+  retry: policy.retry,
+  clear: policy.clear,
+  size: policy.size,
+  clone: policy.clone,
+  deepFreeze: policy.deepFreeze,
+
+  // Return a new frozen snapshot in which `tags` are allowed in addition to
+  // the snapshot's current allowedTags. The input snapshot is never mutated.
+  // A snapshot with `allowedTags: false` already allows every tag, so it is
+  // returned as a fresh frozen copy unchanged.
+  allowTags: function(snapshot, tags) {
+    return mutate(snapshot, function(options) {
+      if (options.allowedTags === false) {
+        return;
+      }
+      options.allowedTags = (options.allowedTags || []).concat(tags);
+    });
+  },
+
+  // Return a new frozen snapshot in which `tags` are no longer allowed.
+  // Removing tags from an `allowedTags: false` (allow everything) snapshot
+  // is not expressible without an explicit tag list, so such snapshots are
+  // returned unchanged.
+  disallowTags: function(snapshot, tags) {
+    const disallowed = [].concat(tags);
+    return mutate(snapshot, function(options) {
+      if (options.allowedTags === false) {
+        return;
+      }
+      options.allowedTags = (options.allowedTags || [])
+        .filter(function(tag) {
+          return disallowed.indexOf(tag) === -1;
+        });
+    });
+  },
+
+  // Return a new frozen snapshot allowing `attributes` on `tag` (or on every
+  // tag when `tag` is `*`), in addition to the snapshot's current rules.
+  // Nested attribute rules are cloned, so the published snapshot and the
+  // cache stay untouched.
+  allowAttributes: function(snapshot, tag, attributes) {
+    return mutate(snapshot, function(options) {
+      const map = options.allowedAttributes || {};
+      const current = map[tag] ? map[tag].slice() : [];
+      map[tag] = current.concat(attributes);
+      options.allowedAttributes = map;
+    });
+  }
+};
+
+// Apply `fn` to an isolated, mutable clone of `snapshot`, then deep-freeze
+// and return the result. The source snapshot and the cached original
+// configuration are never modified.
+function mutate(snapshot, fn) {
+  const working = policy.clone(snapshot);
+  fn(working);
+  return policy.deepFreeze(working);
+}

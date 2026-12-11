@@ -834,6 +834,63 @@ There should be spaces between <b>these</b> words.
 
 This is a simplified example that is not meant to be production-ready. For your specific case, you may want to keep track of currently open tags, using the open and close events to push and pop items on the stack, or only insert spaces next to a subset of disallowed tags.
 
+## Per-request policy snapshots
+
+Multi-tenant applications often start many requests from the same initial
+configuration, occasionally extending it for a single request (for example,
+allowing one extra tag for one tenant). Sharing one mutable configuration
+object between requests is unsafe: once a request appends an allowed tag,
+every later request built from the same object accepts that tag too.
+
+`sanitizeHtml.policy` caches each distinct initial configuration once and hands
+out isolated, **deep-frozen** snapshots per request. A request can extend its
+own snapshot freely; neither the cached original nor any other request can
+observe the change.
+
+```js
+const sanitizeHtml = require('sanitize-html');
+
+// Cache (or fetch the cached entry for) an initial configuration. The cached
+// copy is deep-frozen, so mutating your own object afterwards has no effect
+// on requests.
+const entry = sanitizeHtml.policy.register({
+  allowedTags: [ 'p', 'img' ],
+  allowedAttributes: { img: [ 'src' ] }
+});
+
+// Every release is an independent frozen snapshot. Two requests using the
+// same initial configuration never share nested arrays or objects.
+const tenantA = sanitizeHtml.policy.release(entry);
+const tenantB = sanitizeHtml.policy
+  .allowTags(sanitizeHtml.policy.release(entry), [ 'marquee' ]);
+
+sanitizeHtml('<marquee>slide</marquee>', tenantA);
+// 'slide' — marquee is not part of tenant A's policy.
+
+sanitizeHtml('<marquee>slide</marquee>', tenantB);
+// '<marquee>slide</marquee>' — tenant B's extension stays private to it.
+```
+
+### API
+
+| Method | Description |
+| ------ | ----------- |
+| `register(options)` | Cache and deep-freeze an initial configuration, returning a stable cache entry. Identical configurations share one entry. |
+| `release(entryOrOptions)` | Return a fresh, isolated, deep-frozen snapshot of the original configuration. Accepts a cache entry, a previously released snapshot, or a raw options object. |
+| `retry(entryOrOptions)` | Equivalent to `release`: a failed or modified attempt restarts from the untouched original configuration, never from a previous snapshot. |
+| `allowTags(snapshot, tags)` | Return a new frozen snapshot that also allows `tags` (a string or array). |
+| `disallowTags(snapshot, tags)` | Return a new frozen snapshot that no longer allows `tags`. |
+| `allowAttributes(snapshot, tag, attributes)` | Return a new frozen snapshot that also allows `attributes` on `tag` (use `'*'` for every tag). Nested attribute rules are cloned. |
+| `clear()` | Empty the cache. Mainly useful in tests. |
+| `size()` | Number of distinct initial configurations currently cached. |
+
+All snapshots and their nested rules (arrays and objects, including
+`allowedAttributes` maps) are frozen with `Object.freeze`; in strict mode an
+attempt to mutate a published snapshot throws a `TypeError`. The helper
+methods never mutate their input — they return a new snapshot, so the source
+snapshot and the cached original remain unchanged. Releasing the same initial
+configuration again always starts from its original tag and attribute sets.
+
 ## About ApostropheCMS
 
 sanitize-html was created at [P'unk Avenue](https://punkave.com) for use in [ApostropheCMS](https://apostrophecms.com), an open-source content management system built on Node.js. If you like sanitize-html you should definitely check out ApostropheCMS.
