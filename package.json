@@ -8,7 +8,7 @@
     "index.js"
   ],
   "scripts": {
-    "test": "npx eslint . && mocha test/test.js"
+    "test": "eslint . && mocha test/test.js test/depth-bounded.js"
   },
   "repository": {
     "type": "git",

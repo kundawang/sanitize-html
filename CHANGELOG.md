@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- Add the `maxDepth` option, a hard ceiling on nested element levels (default `256`). A document that crosses the ceiling is rejected deterministically with `DepthLimitExceededError` (`SANITIZE_HTML_DEPTH_LIMIT_EXCEEDED`) instead of returning a partially cleaned tree; `maxDepth: false` (or `null`) restores unlimited nesting. The new `sanitizeHtml.sanitizeDocuments` helper cleans a batch of independent documents with isolated per-document success and error outcomes, so a depth overflow or callback failure in one document cannot affect the depth state or result of the next. The soft `nestingLimit` strip-excess behavior and all existing output are unchanged.
+
 ## 2.16.0 (2025-04-16)
 
 - Add `onOpenTag` and `onCloseTag` events to enable advanced filtering to hook into the parser. Thhanks to [Rimvydas Naktinis](https://github.com/naktinis).

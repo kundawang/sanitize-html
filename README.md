@@ -790,6 +790,45 @@ nestingLimit: 6
 
 This will prevent the user from nesting tags more than 6 levels deep. Tags deeper than that are stripped out exactly as if they were disallowed. Note that this means text is preserved in the usual ways where appropriate.
 
+### Bounded depth with deterministic rejection
+
+`nestingLimit` is a soft limit: tags past the limit are stripped like disallowed tags and the rest of the document is still processed and returned. When cleaning batches of untrusted documents you may instead want a hard ceiling that rejects an over-deep document as a whole, so an extremely nested payload can never publish a partially cleaned tree.
+
+The `maxDepth` option is the maximum number of nested element levels accepted along any path. It defaults to `256`: a document with exactly 256 nested levels is cleaned normally and its output is identical to cleaning the same document with the bound disabled. The opening tag at level 257 makes `sanitizeHtml` throw a `DepthLimitExceededError` synchronously, with `code: 'SANITIZE_HTML_DEPTH_LIMIT_EXCEEDED'` and `depth`, `limit` and `tag` properties. Because `sanitizeHtml` returns a string, a throw means no result is returned for that document.
+
+```javascript
+try {
+  const clean = sanitizeHtml(veryDeepHtml, { maxDepth: 256 });
+} catch (e) {
+  if (e.code === 'SANITIZE_HTML_DEPTH_LIMIT_EXCEEDED') {
+    // Reject this document only; no partial output was produced.
+  }
+}
+```
+
+Set `maxDepth: false` (or `null`) to disable the hard ceiling and restore unlimited nesting. A positive integer is required; any other value throws a `TypeError`. `maxDepth` is independent of `nestingLimit`, which keeps its existing strip-the-excess behavior.
+
+Every `sanitizeHtml` call keeps its own depth counter, parser stack and output buffer, so a rejected document cannot raise the depth of the next call. To process a fixed set of independent documents with a separate success or failure for each one, use `sanitizeHtml.sanitizeDocuments`:
+
+```javascript
+const outcomes = sanitizeHtml.sanitizeDocuments([
+  { id: 'normal', html: '<p>Hello</p>' },
+  { id: 'deep', html: nested256Html },
+  { id: 'too-deep', html: ultraDeepHtml },
+  { id: 'next', html: '<p>Fresh document</p>' }
+], { maxDepth: 256 });
+
+// [
+//   { index: 0, id: 'normal', ok: true, html: '<p>Hello</p>' },
+//   { index: 1, id: 'deep', ok: true, html: '...' },
+//   { index: 2, id: 'too-deep', ok: false, error: DepthLimitExceededError,
+//     code: 'SANITIZE_HTML_DEPTH_LIMIT_EXCEEDED' },
+//   { index: 3, id: 'next', ok: true, html: '<p>Fresh document</p>' }
+// ]
+```
+
+Each document runs through its own `sanitizeHtml` invocation. A depth overflow or any other thrown error is captured as that document's `ok: false` result (with no `html` field), and the following document starts from depth zero. Plain HTML strings are accepted as documents as well as `{ id, html }` objects; the `content` and `input` keys are accepted as payload aliases. `sanitizeHtml.DepthLimitExceededError` exposes the error class for `instanceof` checks.
+
 ### Advanced filtering
 
 For more advanced filtering you can hook directly into the parsing process using tag open and tag close events.

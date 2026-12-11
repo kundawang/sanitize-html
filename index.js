@@ -12,6 +12,57 @@ const mediaTags = [
 // Tags that are inherently vulnerable to being used in XSS attacks.
 const vulnerableTags = [ 'script', 'style' ];
 
+// Default hard ceiling on nested element levels along any path. A document
+// with exactly MAX_DEPTH levels is accepted; a tag opening at the next level
+// aborts the whole document with DepthLimitExceededError instead of emitting
+// a partial tree. Pass `maxDepth: false` (or `null`) to disable the bound and
+// keep the historical unlimited nesting behavior.
+const DEFAULT_MAX_DEPTH = 256;
+
+// Thrown synchronously from sanitizeHtml (and captured per document by
+// sanitizeHtml.sanitizeDocuments) when an opening tag would take the document
+// past the configured `maxDepth`. The sanitizer returns no string in this
+// case, so an over-deep document can never be published as a half-cleaned
+// tree.
+class DepthLimitExceededError extends Error {
+  constructor(details) {
+    const info = details || {};
+    const depth = info.depth;
+    const limit = info.limit;
+    const tag = info.tag;
+    // `depth` is zero-based, so the offending tag is level depth + 1.
+    const levelText = typeof depth === 'number' ? String(depth + 1) : 'unknown';
+    super(
+      'HTML nesting depth ' + levelText + ' exceeds the maxDepth limit of ' +
+      limit + (tag ? ' (offending tag: <' + tag + '>)' : '')
+    );
+    this.name = 'DepthLimitExceededError';
+    // Stable machine-readable code for batch runners and callers.
+    this.code = 'SANITIZE_HTML_DEPTH_LIMIT_EXCEEDED';
+    // Zero-based depth of the offending opening tag: the number of element
+    // levels already open on its path before this tag.
+    this.depth = depth;
+    this.limit = limit;
+    this.tag = tag;
+  }
+}
+
+// Normalize the hard depth bound. `undefined`/`null` fall back to the default
+// ceiling (options merged over sanitizeHtml.defaults already supply the
+// default when the option is omitted); `false` disables the bound.
+function normalizeMaxDepth(value) {
+  if (value === false) {
+    return Infinity;
+  }
+  if (value === undefined || value === null) {
+    return DEFAULT_MAX_DEPTH;
+  }
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+  throw new TypeError('maxDepth must be a positive integer, false, null or undefined');
+}
+
 function each(obj, cb) {
   if (obj) {
     Object.keys(obj).forEach(function (key) {
@@ -118,6 +169,10 @@ function sanitizeHtml(html, options, _recursing) {
   options = Object.assign({}, sanitizeHtml.defaults, options);
   options.parser = Object.assign({}, htmlParserDefaults, options.parser);
 
+  // Per-call value: the depth ceiling is never stored on shared or module
+  // state, so a rejected document cannot raise the counter for the next one.
+  const maxDepth = normalizeMaxDepth(options.maxDepth);
+
   const tagAllowed = function (name) {
     return options.allowedTags === false || (options.allowedTags || []).indexOf(name) > -1;
   };
@@ -220,6 +275,19 @@ function sanitizeHtml(html, options, _recursing) {
 
   const parser = new htmlparser.Parser({
     onopentag: function(name, attribs) {
+      // Hard bounded depth: stop this document at the ceiling instead of
+      // stripping the excess tags (nestingLimit) and continuing to parse and
+      // emit. The throw unwinds parser.write/end straight out of this call;
+      // the partial `result` is local and never returned. The parser and all
+      // depth/stack state are per-call, so the next document starts at zero.
+      if (maxDepth !== Infinity && depth >= maxDepth) {
+        throw new DepthLimitExceededError({
+          depth: depth,
+          limit: maxDepth,
+          tag: name
+        });
+      }
+
       if (options.onOpenTag) {
         options.onOpenTag(name, attribs);
       }
@@ -931,7 +999,11 @@ sanitizeHtml.defaults = {
   allowProtocolRelative: true,
   enforceHtmlBoundary: false,
   parseStyleAttributes: true,
-  preserveEscapedAttributes: false
+  preserveEscapedAttributes: false,
+  // Hard ceiling on nested element levels per document. Exactly this many
+  // levels are accepted; the next level rejects the whole document with
+  // DepthLimitExceededError. Set to false (or null) for unlimited nesting.
+  maxDepth: DEFAULT_MAX_DEPTH
 };
 
 sanitizeHtml.simpleTransform = function(newTagName, newAttribs, merge) {
@@ -953,4 +1025,66 @@ sanitizeHtml.simpleTransform = function(newTagName, newAttribs, merge) {
       attribs: attribs
     };
   };
+};
+
+// Exposed so callers can detect the deterministic depth rejection without
+// matching on error messages.
+sanitizeHtml.DepthLimitExceededError = DepthLimitExceededError;
+
+// Clean a batch of independent documents with per-document success/failure
+// results. Each document goes through its own sanitizeHtml call, so the depth
+// counter, parser stack, skip maps and output buffer are created from zero
+// for every document and discarded on return or on a thrown error. A depth
+// overflow (or any other failure) is captured as that document's `ok: false`
+// result and never touches the next document or the sanitizer's shared
+// defaults.
+//
+// `documents` is an array of HTML strings or objects of the form
+// `{ id?: string|number, html: string }` (the `content` and `input` keys
+// are accepted as aliases for the HTML payload). The returned array is
+// aligned with the input order; successful entries are
+// `{ index, id?, ok: true, html }` and failed entries are
+// `{ index, id?, ok: false, error, code }` with no `html` field, so a
+// rejected document never publishes a partial tree.
+sanitizeHtml.sanitizeDocuments = function sanitizeDocuments(documents, options) {
+  if (!Array.isArray(documents)) {
+    throw new TypeError('sanitizeHtml.sanitizeDocuments expects an array of documents');
+  }
+  return documents.map(function(doc, index) {
+    let id;
+    let html;
+    if (typeof doc === 'string') {
+      html = doc;
+    } else if (doc && typeof doc === 'object') {
+      id = doc.id;
+      if (doc.html !== undefined) {
+        html = doc.html;
+      } else if (doc.content !== undefined) {
+        html = doc.content;
+      } else {
+        html = doc.input;
+      }
+    } else {
+      html = doc;
+    }
+
+    const base = { index: index };
+    if (id !== undefined) {
+      base.id = id;
+    }
+
+    try {
+      const cleaned = sanitizeHtml(html, options);
+      return Object.assign({}, base, {
+        ok: true,
+        html: cleaned
+      });
+    } catch (error) {
+      return Object.assign({}, base, {
+        ok: false,
+        error: error,
+        code: error && error.code ? error.code : 'SANITIZE_HTML_FAILED'
+      });
+    }
+  });
 };
