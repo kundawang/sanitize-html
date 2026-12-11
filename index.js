@@ -45,6 +45,204 @@ function isEmptyObject(obj) {
   return true;
 }
 
+// Escape the markup characters of a fragment that never reaches a lexical
+// closing delimiter (an unclosed tag, closing tag, comment or markup
+// declaration). Entity references that are already syntactically valid are
+// left alone so that existing entities are never escaped a second time.
+function escapeUnterminatedMarkup(fragment) {
+  return fragment
+    .replace(/&(?![a-zA-Z0-9#]{1,20};)/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+// Find the first '>' that is not inside a quoted attribute value. Returns -1
+// when the tag is truncated before its closing bracket.
+function findUnquotedGreaterThan(html, from) {
+  let quote = null;
+  for (let i = from + 1; i < html.length; i++) {
+    const ch = html[i];
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === '\'') {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Locate the start of a case-insensitive closing tag for a raw-text element
+// (`</script>` / `</style>`) at or after `from`. Returns the index of the
+// '<', or -1 when no such closing sequence exists. A tag-name boundary is
+// required so `</scriptx>` is not mistaken for `</script>`.
+function findRawElementClose(html, from, tagName) {
+  const closePattern = new RegExp('</' + tagName + '(?![a-zA-Z0-9-])', 'gi');
+  closePattern.lastIndex = from;
+  const match = closePattern.exec(html);
+  return match ? match.index : -1;
+}
+
+// Read the lower-cased tag name starting at a tag-like '<' (optionally
+// followed by '/').
+function readTagName(html, open) {
+  let i = open + 1;
+  if (html[i] === '/') {
+    i++;
+  }
+  const start = i;
+  while (i < html.length && /[a-zA-Z0-9-]/.test(html[i])) {
+    i++;
+  }
+  return html.slice(start, i).toLowerCase();
+}
+
+// Deterministically normalize unbalanced input for the escape modes.
+//
+// htmlparser2 drops or flushes tag-like input that never reaches its closing
+// bracket inconsistently (for example `<hello`, `<hello class="x"` or
+// `<script` at end of input). Relying on the parser's last token index to
+// append a remainder can slice the fragment in the middle of its attributes,
+// drop the tag name and double-encode entities.
+//
+// This scan leaves every complete lexical construct byte for byte, so the
+// ordinary allowlist/escape pipeline and its established output are
+// unchanged. Only a tag-like fragment with no terminating delimiter in normal
+// content is rewritten as entity-escaped text; the rewritten stream then goes
+// through the normal parser and text-escaping path exactly once.
+//
+// script/style are raw-text elements: their content is delivered verbatim by
+// the parser (entities are not decoded), so an unbalanced fragment inside one
+// is copied through unchanged and escaped by the ordinary text path instead
+// of being pre-entity-encoded.
+//
+// The function is pure: it keeps no parser, skip or document state, so the
+// same slice yields the same result on retry and successive documents are
+// fully isolated.
+function normalizeUnbalancedInput(html) {
+  if (typeof html !== 'string' || html.length === 0) {
+    return html;
+  }
+  let output = '';
+  let cursor = 0;
+  const length = html.length;
+  let rawElement = null;
+
+  while (cursor < length) {
+    if (rawElement !== null) {
+      const closeStart = findRawElementClose(html, cursor, rawElement);
+      if (closeStart === -1) {
+        // The raw-text element is never closed: preserve the remainder so the
+        // parser's raw-text path escapes its brackets exactly once.
+        output += html.slice(cursor);
+        cursor = length;
+        break;
+      }
+      output += html.slice(cursor, closeStart);
+      cursor = closeStart;
+    }
+
+    const open = html.indexOf('<', cursor);
+    if (open === -1) {
+      output += html.slice(cursor);
+      break;
+    }
+    // Plain text preceding this '<'.
+    output += html.slice(cursor, open);
+
+    const next = html[open + 1];
+    const startsTagName = next !== undefined && /[a-zA-Z]/.test(next);
+    const startsClosingTag = next === '/';
+    const startsMarkupDeclaration = next === '!';
+
+    // A '<' that does not begin a tag, closing tag or markup declaration is
+    // ordinary text (e.g. "a < b", "<3" or "<="); keep it for the normal text
+    // escaping path.
+    if (!startsTagName && !startsClosingTag && !startsMarkupDeclaration) {
+      output += html[open];
+      cursor = open + 1;
+      continue;
+    }
+
+    // Comments terminate with '-->' rather than the first '>'.
+    if (html.startsWith('<!--', open)) {
+      const end = html.indexOf('-->', open + 4);
+      if (end !== -1) {
+        const stop = end + 3;
+        output += html.slice(open, stop);
+        cursor = stop;
+      } else {
+        output += escapeUnterminatedMarkup(html.slice(open));
+        cursor = length;
+      }
+      continue;
+    }
+
+    // CDATA sections terminate with ']]>'.
+    if (html.startsWith('<![CDATA[', open)) {
+      const end = html.indexOf(']]>', open + 9);
+      if (end !== -1) {
+        const stop = end + 3;
+        output += html.slice(open, stop);
+        cursor = stop;
+      } else {
+        output += escapeUnterminatedMarkup(html.slice(open));
+        cursor = length;
+      }
+      continue;
+    }
+
+    // Other markup declarations (<!DOCTYPE ...>) terminate at the first '>'.
+    if (startsMarkupDeclaration) {
+      const close = findUnquotedGreaterThan(html, open);
+      if (close !== -1) {
+        output += html.slice(open, close + 1);
+        cursor = close + 1;
+      } else {
+        output += escapeUnterminatedMarkup(html.slice(open));
+        cursor = length;
+      }
+      continue;
+    }
+
+    // An ordinary opening or closing tag terminates at the first '>' outside
+    // quoted attribute values.
+    const tagName = readTagName(html, open);
+    const close = findUnquotedGreaterThan(html, open);
+    if (close === -1) {
+      if (rawElement !== null && startsClosingTag && tagName === rawElement) {
+        // A truncated raw-text closing sequence such as "</script" at EOF is
+        // still consumed as raw text by the parser, which escapes its brackets
+        // itself; rewriting it here would double-encode the entities.
+        output += html.slice(open);
+      } else {
+        // Truncated/unclosed tag-like fragment: keep it as escaped text rather
+        // than letting the parser publish a partial tag or attribute fragment.
+        output += escapeUnterminatedMarkup(html.slice(open));
+      }
+      cursor = length;
+      break;
+    }
+
+    output += html.slice(open, close + 1);
+    cursor = close + 1;
+    if (startsClosingTag) {
+      if (rawElement !== null && tagName === rawElement) {
+        rawElement = null;
+      }
+    } else if (tagName === 'script' || tagName === 'style') {
+      // A self-closing raw-text tag does not enter raw-text content mode.
+      if (html[close - 1] !== '/') {
+        rawElement = tagName;
+      }
+    }
+  }
+  return output;
+}
+
 function stringifySrcset(parsedSrcset) {
   return parsedSrcset.map(function(part) {
     if (!part.url) {
@@ -217,6 +415,15 @@ function sanitizeHtml(html, options, _recursing) {
   let addedText = false;
 
   initializeState();
+
+  // In escape modes, deterministically neutralize truncated/unbalanced
+  // tag-like fragments before parsing so they can never be reassembled into
+  // executable tags or published as half tags. Other modes keep the exact
+  // historical parser input and behavior.
+  const parserInput = (options.disallowedTagsMode === 'escape' ||
+    options.disallowedTagsMode === 'recursiveEscape')
+    ? normalizeUnbalancedInput(html)
+    : html;
 
   const parser = new htmlparser.Parser({
     onopentag: function(name, attribs) {
@@ -640,18 +847,8 @@ function sanitizeHtml(html, options, _recursing) {
       addedText = false;
     }
   }, options.parser);
-  parser.write(html);
+  parser.write(parserInput);
   parser.end();
-
-  if (options.disallowedTagsMode === 'escape' || options.disallowedTagsMode === 'recursiveEscape') {
-    const lastParsedIndex = parser.endIndex;
-    if (lastParsedIndex != null && lastParsedIndex >= 0 && lastParsedIndex < html.length) {
-      const unparsed = html.substring(lastParsedIndex);
-      result += escapeHtml(unparsed);
-    } else if ((lastParsedIndex == null || lastParsedIndex < 0) && html.length > 0 && result === '') {
-      result = escapeHtml(html);
-    }
-  }
 
   return result;
 

@@ -1,5 +1,6 @@
 const assert = require('assert');
 const sinon = require('sinon');
+const htmlparser = require('htmlparser2');
 
 describe('sanitizeHtml', function() {
   let sanitizeHtml;
@@ -1685,6 +1686,225 @@ describe('sanitizeHtml', function() {
       disallowedTagsMode: 'recursiveEscape'
     }), 'Hello &lt;world');
   });
+
+  // Regression coverage for deterministic escaping of unbalanced input in
+  // escape / recursiveEscape modes. These cases guard the two acceptance
+  // gates: ordinary cleaning output stays compatible, and every unbalanced
+  // fragment survives only as text with no reusable skip state across
+  // retries or documents.
+  //
+  // The suite's first test assigns the shared `sanitizeHtml` binding; this
+  // hook keeps the block runnable under a `--grep` that skips that test.
+  before(function() {
+    sanitizeHtml = require('../index.js');
+  });
+
+  function tagNamesInOutput(html) {
+    const names = [];
+    const tagParser = new htmlparser.Parser({
+      onopentag: function(name) {
+        names.push(name.toLowerCase());
+      }
+    }, { decodeEntities: true });
+    tagParser.write(html);
+    tagParser.end();
+    return names;
+  }
+
+  const unbalancedFixedSample = [
+    '<p>正常段落 <b>加粗</b></p>',
+    '<a href="https://example.com/">链接</a>',
+    '纯文本：a < b，c > d，实体 &amp; 不变',
+    '<!-- 普通注释 -->',
+    '<hello>',
+    '<div><wiggly>嵌套<b>未闭合',
+    '<img src="x.png" onerror="alert(1)">',
+    '<script>alert(1)'
+  ].join('\n');
+
+  it('should escape an unclosed tag with attributes as a single text fragment', function() {
+    assert.equal(sanitizeHtml('<hello class="x" title="a&amp;b"', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;hello class="x" title="a&amp;b"');
+    assert.equal(sanitizeHtml('<hello class="x" title="a&amp;b"', {
+      disallowedTagsMode: 'recursiveEscape'
+    }), '&lt;hello class="x" title="a&amp;b"');
+    assert.equal(sanitizeHtml('<img src="x" onerror="alert(1)"', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;img src="x" onerror="alert(1)"');
+  });
+
+  it('should not swallow the opening bracket of a truncated raw-text tag', function() {
+    assert.equal(sanitizeHtml('<script', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;script');
+    assert.equal(sanitizeHtml('<style', {
+      disallowedTagsMode: 'recursiveEscape'
+    }), '&lt;style');
+  });
+
+  it('should escape truncated comments and markup declarations as text', function() {
+    assert.equal(sanitizeHtml('<!-- unclosed comment', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;!-- unclosed comment');
+    assert.equal(sanitizeHtml('<!-- x --', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;!-- x --');
+    assert.equal(sanitizeHtml('<!DOCTYPE html', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;!DOCTYPE html');
+  });
+
+  it('should escape a truncated raw-text closing sequence exactly once', function() {
+    assert.equal(sanitizeHtml('<script>alert(1)</script', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;script&gt;alert(1)&lt;/script');
+    assert.equal(sanitizeHtml('<style>x</style', {
+      disallowedTagsMode: 'recursiveEscape'
+    }), '&lt;style&gt;x&lt;/style');
+  });
+
+  it('should not double-escape ordinary entities, comments or closed tags', function() {
+    assert.equal(sanitizeHtml('a &amp; b &lt;c&gt;', {
+      disallowedTagsMode: 'escape'
+    }), 'a &amp; b &lt;c&gt;');
+    assert.equal(sanitizeHtml('&lt;script&gt;', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;script&gt;');
+    assert.equal(sanitizeHtml('<p><!-- comment -->x</p>', {
+      disallowedTagsMode: 'escape'
+    }), '<p>x</p>');
+    assert.equal(sanitizeHtml('<wiggly>x</wiggly>', {
+      disallowedTagsMode: 'escape'
+    }), '&lt;wiggly&gt;x&lt;/wiggly&gt;');
+    assert.equal(sanitizeHtml('<p>Hello <b>there</b></p>', {
+      disallowedTagsMode: 'escape'
+    }), '<p>Hello <b>there</b></p>');
+    assert.equal(sanitizeHtml('<a href="https://example.com">link</a>', {
+      disallowedTagsMode: 'escape'
+    }), '<a href="https://example.com">link</a>');
+  });
+
+  it('should keep comparison brackets in plain text on the normal escaping path', function() {
+    assert.equal(sanitizeHtml('a < b and c > d', {
+      disallowedTagsMode: 'escape'
+    }), 'a &lt; b and c &gt; d');
+    assert.equal(sanitizeHtml('5 < 10 > 3', {
+      disallowedTagsMode: 'recursiveEscape'
+    }), '5 &lt; 10 &gt; 3');
+  });
+
+  it('should render the fixed mixed sample as allowed tags plus text only', function() {
+    const allowed = sanitizeHtml.defaults.allowedTags;
+    const escaped = sanitizeHtml(unbalancedFixedSample, {
+      disallowedTagsMode: 'escape'
+    });
+    const recursive = sanitizeHtml(unbalancedFixedSample, {
+      disallowedTagsMode: 'recursiveEscape'
+    });
+
+    assert.deepEqual(tagNamesInOutput(escaped).filter(function(name) {
+      return allowed.indexOf(name) === -1;
+    }), []);
+    assert.deepEqual(tagNamesInOutput(recursive).filter(function(name) {
+      return allowed.indexOf(name) === -1;
+    }), []);
+
+    assert.ok(escaped.indexOf('<p>正常段落 <b>加粗</b></p>') === 0);
+    assert.ok(escaped.indexOf('<a href="https://example.com/">链接</a>') !== -1);
+    assert.ok(escaped.indexOf('纯文本：a &lt; b，c &gt; d，实体 &amp; 不变') !== -1);
+    assert.ok(escaped.indexOf('&lt;hello&gt;') !== -1);
+    assert.ok(escaped.indexOf('&lt;wiggly&gt;') !== -1);
+    assert.ok(escaped.indexOf('&lt;img src="x.png" /&gt;') !== -1);
+    assert.ok(escaped.indexOf('&lt;script&gt;alert(1)') !== -1);
+    // The closed ordinary comment is dumped (as always), not re-escaped.
+    assert.ok(escaped.indexOf('&lt;!--') === -1);
+    // The ordinary entity in text is escaped once.
+    assert.ok(!/&amp;amp;/.test(escaped));
+    // recursiveEscape also escapes the nested allowed child of a skipped tag.
+    assert.ok(recursive.indexOf('&lt;wiggly&gt;嵌套&lt;b&gt;未闭合') !== -1);
+  });
+
+  it('should keep every truncation prefix deterministic and free of executable tags', function() {
+    const allowed = sanitizeHtml.defaults.allowedTags;
+    const masters = [
+      unbalancedFixedSample,
+      '<div><script>alert(1)<hello class="x">嵌套<!-- c --> &amp; text',
+      '<!-- comment --><p>ok</p><img src=x onerror=alert(1)><bad'
+    ];
+    [ 'escape', 'recursiveEscape' ].forEach(function(mode) {
+      masters.forEach(function(master) {
+        for (let i = 1; i <= master.length; i++) {
+          const slice = master.substring(0, i);
+          const first = sanitizeHtml(slice, { disallowedTagsMode: mode });
+          const second = sanitizeHtml(slice, { disallowedTagsMode: mode });
+          assert.strictEqual(first, second, 'non-deterministic prefix at ' + i);
+          const unexpected = tagNamesInOutput(first).filter(function(name) {
+            return allowed.indexOf(name) === -1;
+          });
+          assert.deepEqual(unexpected, [], 'executable tag in prefix ' + i + ': ' + first);
+        }
+      });
+    });
+  });
+
+  it('should retry the same slice identically and isolate state between documents', function() {
+    const recursiveOpts = { disallowedTagsMode: 'recursiveEscape' };
+    const trickySlice = '<div><wiggly><b>nested<hello class="x"';
+
+    assert.strictEqual(
+      sanitizeHtml(trickySlice, recursiveOpts),
+      sanitizeHtml(trickySlice, recursiveOpts)
+    );
+    assert.strictEqual(sanitizeHtml('<p>first</p>', recursiveOpts), '<p>first</p>');
+    sanitizeHtml(trickySlice, recursiveOpts);
+    assert.strictEqual(sanitizeHtml('<p>second</p>', recursiveOpts), '<p>second</p>');
+
+    // A heavy unbalanced document must not leave skip state for the next one.
+    const heavy = '<div>' + '<wiggly>x</wiggly>'.repeat(100) + '<unclosed';
+    sanitizeHtml(heavy, recursiveOpts);
+    assert.strictEqual(sanitizeHtml('<p>clean</p>', recursiveOpts), '<p>clean</p>');
+
+    // A truncated attempt and a retry of the same slice are stable; the
+    // corrected complete document is processed by a fresh state.
+    const truncated = '<p>ok</p><script>al';
+    const corrected = '<p>ok</p><script>alert(1)</script>';
+    assert.strictEqual(
+      sanitizeHtml(truncated, { disallowedTagsMode: 'escape' }),
+      sanitizeHtml(truncated, { disallowedTagsMode: 'escape' })
+    );
+    assert.strictEqual(
+      sanitizeHtml(corrected, { disallowedTagsMode: 'escape' }),
+      '<p>ok</p>&lt;script&gt;alert(1)&lt;/script&gt;'
+    );
+  });
+
+  it('should keep the issue #706 preserveEscapedAttributes configuration correct', function() {
+    const opts = {
+      allowedAttributes: Object.assign({}, sanitizeHtml.defaults.allowedAttributes, {
+        span: [ 'data-userid' ],
+        '*': [ 'class' ]
+      }),
+      disallowedTagsMode: 'recursiveEscape',
+      preserveEscapedAttributes: true
+    };
+    const allowed = sanitizeHtml.defaults.allowedTags.concat([ 'span' ]);
+
+    assert.equal(sanitizeHtml('<hello', opts), '&lt;hello');
+    assert.equal(sanitizeHtml('<hello you', opts), '&lt;hello you');
+    assert.equal(sanitizeHtml('<hello you class="x"', opts), '&lt;hello you class="x"');
+    assert.equal(
+      sanitizeHtml('<span data-userid="42" class="c">hi</span>', opts),
+      '<span data-userid="42" class="c">hi</span>'
+    );
+
+    const output = sanitizeHtml('<hello class="x" title="a&amp;b"', opts);
+    assert.equal(output, '&lt;hello class="x" title="a&amp;b"');
+    assert.deepEqual(tagNamesInOutput(output).filter(function(name) {
+      return allowed.indexOf(name) === -1;
+    }), []);
+  });
+
   it('should remove non-boolean attributes that are empty', function() {
     assert.equal(sanitizeHtml('<a href target="_blank">hello</a>', {
     }), '<a target="_blank">hello</a>');
